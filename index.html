@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>会議文字起こし（試験版）</title>
+<style>
+  :root { --bg:#f6f4ef; --card:#fff; --ink:#22201c; --sub:#77726a; --line:#e4dfd5; --rec:#c8372d; --them:#2f5f8f; --me:#2f6f4f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:"Yu Gothic UI","Meiryo",sans-serif; }
+  main { max-width:760px; margin:28px auto; padding:0 20px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .lead { color:var(--sub); font-size:13px; margin:0 0 18px; line-height:1.7; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:14px; }
+  input[type=text] { width:100%; font-size:15px; padding:9px 12px; border:1px solid var(--line); border-radius:8px; font-family:inherit; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+  button { font-family:inherit; font-size:15px; padding:10px 20px; border-radius:999px; border:none; cursor:pointer; }
+  #go { background:var(--rec); color:#fff; min-width:150px; }
+  #go.on { background:var(--ink); }
+  button.ghost { background:transparent; border:1px solid var(--line); font-size:13px; padding:7px 14px; }
+  label.chk { font-size:13px; color:var(--sub); display:flex; gap:6px; align-items:center; }
+  .st { font-size:13px; display:grid; grid-template-columns:120px 1fr; gap:6px 10px; margin-top:14px; }
+  .st b { font-weight:normal; color:var(--sub); }
+  .ok { color:var(--me); } .ng { color:var(--rec); }
+  #log { font-size:15px; line-height:1.85; min-height:160px; max-height:55vh; overflow:auto; }
+  .ln { margin:0 0 8px; }
+  .who { font-size:12px; padding:1px 8px; border-radius:999px; color:#fff; margin-right:6px; }
+  .who.them { background:var(--them); } .who.me { background:var(--me); }
+  .t { font-size:11px; color:var(--sub); margin-right:6px; font-variant-numeric:tabular-nums; }
+  .interim { color:var(--sub); }
+  .note { font-size:12px; color:var(--sub); line-height:1.8; }
+  details { font-size:12px; color:var(--sub); }
+  #diag { white-space:pre-wrap; font-family:Consolas,monospace; font-size:11px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>会議文字起こし（試験版）</h1>
+  <p class="lead">Zoom・Teams・Meet など、PCから聞こえる相手の声と、自分のマイクの声を、Chromeの音声認識で文字にします。終わったら「コピー」して Claude に渡せば議事録になります。</p>
+
+  <section class="card">
+    <input type="text" id="title" placeholder="会議名（例：〇〇先生 打ち合わせ）">
+    <div class="row">
+      <button id="go">● 開始</button>
+      <label class="chk"><input type="checkbox" id="useMic" checked>自分の声（マイク）も起こす</label>
+    </div>
+    <p class="note">「開始」を押すと共有画面の選択が出ます。<b>「画面全体」→「システム音声も共有する」をオン</b>にして共有してください（画面の映像は使いません）。<br>
+      録音・文字起こしすることは、相手に一言伝えてください。音声は Chrome の音声認識（Google）で文字になります。</p>
+    <div class="st">
+      <b>相手の声</b><span id="sThem">—</span>
+      <b>自分の声</b><span id="sMe">—</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="margin-top:0;justify-content:space-between">
+      <span class="note" id="count">まだ文字はありません</span>
+      <span>
+        <button class="ghost" id="copy">コピー</button>
+        <button class="ghost" id="save">テキストで保存</button>
+        <button class="ghost" id="clear">消す</button>
+      </span>
+    </div>
+    <div id="log"></div>
+  </section>
+
+  <details><summary>診断情報（うまく動かないとき）</summary><div id="diag"></div></details>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const lines = [];           // {who, t, text}
+let running = false, t0 = 0, displayStream = null, micStream = null;
+const recs = {};            // who -> {rec, interimEl, wantRun}
+
+function diag(msg){ $('diag').textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`; }
+function stamp(){ const s = Math.max(0, Math.floor((Date.now()-t0)/1000)); return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`; }
+function setSt(who, txt, cls){ const el = $(who==='them'?'sThem':'sMe'); el.textContent = txt; el.className = cls||''; }
+
+diag(`UA: ${navigator.userAgent}`);
+diag(`SpeechRecognition: ${SR ? 'あり' : 'なし'}`);
+diag(`getDisplayMedia: ${navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia ? 'あり' : 'なし'}`);
+diag(`isSecureContext: ${window.isSecureContext}`);
+
+function addLine(who, text){
+  text = text.trim(); if (!text) return;
+  const t = stamp();
+  lines.push({who, t, text});
+  const p = document.createElement('p'); p.className = 'ln';
+  const w = document.createElement('span'); w.className = 'who ' + who; w.textContent = who==='them' ? '相手' : '自分';
+  const ts = document.createElement('span'); ts.className = 't'; ts.textContent = t;
+  const tx = document.createElement('span'); tx.textContent = text;
+  p.append(w, ts, tx);
+  const log = $('log'); const iel = recs[who] && recs[who].interimEl;
+  if (iel && iel.parentNode) log.insertBefore(p, iel); else log.appendChild(p);
+  log.scrollTop = log.scrollHeight;
+  $('count').textContent = `${lines.length} 件`;
+}
+
+function makeRec(who, track){
+  const rec = new SR();
+  rec.lang = 'ja-JP'; rec.continuous = true; rec.interimResults = true;
+  const interimEl = document.createElement('p'); interimEl.className = 'ln interim';
+  $('log').appendChild(interimEl);
+  const st = { rec, interimEl, wantRun: true, track };
+  rec.onresult = e => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) addLine(who, r[0].transcript); else interim += r[0].transcript;
+    }
+    interimEl.textContent = interim ? `（${who==='them'?'相手':'自分'}）${interim}` : '';
+  };
+  rec.onstart = () => { setSt(who, '文字起こし中', 'ok'); diag(`${who}: start`); };
+  rec.onerror = e => { diag(`${who}: error ${e.error} ${e.message||''}`);
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { st.wantRun = false; setSt(who, `使えません（${e.error}）`, 'ng'); }
+  };
+  rec.onend = () => {   // Chrome は無音などで止まるので、続ける
+    diag(`${who}: end`);
+    if (running && st.wantRun && (!track || track.readyState === 'live')) {
+      setTimeout(() => { try { startRec(st); } catch(err){ diag(`${who}: restart失敗 ${err.message}`); } }, 300);
+    } else if (!running) setSt(who, '停止', '');
+  };
+  recs[who] = st;
+  startRec(st);
+}
+function startRec(st){ st.track ? st.rec.start(st.track) : st.rec.start(); }
+
+async function start(){
+  if (!SR) { alert('このブラウザは音声認識に対応していません。Chrome で開いてください。'); return; }
+  // 1) 相手の声：画面共有のシステム音声
+  try {
+    displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, systemAudio: 'include' });
+  } catch (e) { diag(`getDisplayMedia: ${e.name} ${e.message}`); setSt('them', '共有がキャンセルされました', 'ng'); return; }
+  const at = displayStream.getAudioTracks()[0];
+  displayStream.getVideoTracks().forEach(v => { v.onended = stop; });
+  running = true; t0 = Date.now();
+  $('go').textContent = '■ 終了'; $('go').classList.add('on');
+  if (!at) { setSt('them', '音声が共有されていません（「システム音声も共有」をオンに）', 'ng'); diag('display: audio track なし'); }
+  else {
+    diag(`display audio: ${at.label}`);
+    try { makeRec('them', at); }
+    catch (e) { setSt('them', `このChromeは相手の声の文字起こしに未対応（${e.name}）`, 'ng'); diag(`start(track): ${e.name} ${e.message}`); }
+  }
+  // 2) 自分の声：マイク
+  if ($('useMic').checked) {
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const mt = micStream.getAudioTracks()[0]; diag(`mic: ${mt.label}`);
+      try { makeRec('me', mt); } catch (e) { diag(`mic start(track): ${e.name} ${e.message} → 通常のマイク認識で再試行`); makeRec('me', null); }
+    } catch (e) { setSt('me', `マイクが使えません（${e.name}）`, 'ng'); diag(`getUserMedia: ${e.name} ${e.message}`); }
+  } else setSt('me', 'オフ', '');
+}
+
+function stop(){
+  if (!running) return;
+  running = false;
+  Object.values(recs).forEach(st => { st.wantRun = false; try { st.rec.stop(); } catch(e){} st.interimEl.textContent=''; });
+  [displayStream, micStream].forEach(s => s && s.getTracks().forEach(t => t.stop()));
+  $('go').textContent = '● 開始'; $('go').classList.remove('on');
+  setSt('them','停止',''); if ($('useMic').checked) setSt('me','停止','');
+}
+
+function asText(){
+  const title = $('title').value.trim() || '会議';
+  const d = new Date(t0 || Date.now());
+  const head = `# ${title}\n\n- 日時：${d.toLocaleString('ja-JP')}\n- 記録：Chrome音声認識による自動文字起こし（未校正）\n\n## 文字起こし\n\n`;
+  return head + lines.map(l => `${l.who==='them'?'相手':'自分'}［${l.t}］${l.text}`).join('\n') + '\n';
+}
+
+$('go').onclick = () => running ? stop() : start();
+$('copy').onclick = async () => { try { await navigator.clipboard.writeText(asText()); $('copy').textContent='コピーしました'; setTimeout(()=>$('copy').textContent='コピー',1500);} catch(e){ alert('コピーできませんでした：'+e.message); } };
+$('save').onclick = () => {
+  const d = new Date(t0 || Date.now()), p = n => String(n).padStart(2,'0');
+  const name = `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${($('title').value.trim()||'会議').replace(/[\\/:*?"<>|]/g,'_')}_文字起こし.md`;
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([asText()], {type:'text/markdown'})); a.download = name; a.click();
+};
+$('clear').onclick = () => { if (confirm('表示中の文字起こしを消しますか？')) { lines.length = 0; $('log').querySelectorAll('.ln:not(.interim)').forEach(n=>n.remove()); $('count').textContent='まだ文字はありません'; } };
+window.addEventListener('beforeunload', e => { if (lines.length) { e.preventDefault(); e.returnValue=''; } });
+</script>
+</body>
+</html>
