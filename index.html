@@ -30,6 +30,8 @@
   .t { font-size:11px; color:var(--sub); margin-right:6px; font-variant-numeric:tabular-nums; }
   .interim { color:var(--sub); }
   .note { font-size:12px; color:var(--sub); line-height:1.8; }
+  .hidden { display:none; }
+  #restore { background:#fbf3e4; border:1px solid #ecd9b4; border-radius:8px; padding:10px 14px; margin:0 0 12px; font-size:13px; }
   details { font-size:12px; color:var(--sub); }
   #diag { white-space:pre-wrap; font-family:Consolas,monospace; font-size:11px; }
 </style>
@@ -62,6 +64,8 @@
         <button class="ghost" id="clear">消す</button>
       </span>
     </div>
+    <div id="restore" class="hidden">前回の文字起こし（<span id="rN"></span>件・<span id="rT"></span>）が残っています。
+      <button class="ghost" id="rYes">戻す</button> <button class="ghost" id="rNo">捨てる</button></div>
     <div id="log"></div>
   </section>
 
@@ -75,7 +79,8 @@ let running = false, t0 = 0, displayStream = null, micStream = null;
 const recs = {};            // who -> {rec, interimEl, wantRun}
 
 function diag(msg){ $('diag').textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`; }
-function stamp(){ const s = Math.max(0, Math.floor((Date.now()-t0)/1000)); return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`; }
+function stamp(){ const s = Math.max(0, Math.floor((Date.now()-t0)/1000)), p = n => String(n).padStart(2,'0');
+  return s >= 3600 ? `${Math.floor(s/3600)}:${p(Math.floor(s%3600/60))}:${p(s%60)}` : `${p(Math.floor(s/60))}:${p(s%60)}`; }
 function setSt(who, txt, cls){ const el = $(who==='them'?'sThem':'sMe'); el.textContent = txt; el.className = cls||''; }
 
 diag(`UA: ${navigator.userAgent}`);
@@ -85,8 +90,10 @@ diag(`isSecureContext: ${window.isSecureContext}`);
 
 function addLine(who, text){
   text = text.trim(); if (!text) return;
-  const t = stamp();
-  lines.push({who, t, text});
+  const l = {who, t: stamp(), text};
+  lines.push(l); renderLine(l); backupSoon();
+}
+function renderLine({who, t, text}){
   const p = document.createElement('p'); p.className = 'ln';
   const w = document.createElement('span'); w.className = 'who ' + who; w.textContent = who==='them' ? '相手' : '自分';
   const ts = document.createElement('span'); ts.className = 't'; ts.textContent = t;
@@ -97,6 +104,32 @@ function addLine(who, text){
   log.scrollTop = log.scrollHeight;
   $('count').textContent = `${lines.length} 件`;
 }
+
+// ---- 控え（このPCのブラウザの中に数秒ごとに保存。落ちても開き直せば戻せる）----
+const BK = 'kaigi-mojiokoshi-backup';
+let bkTimer = null;
+function backupSoon(){ if (!bkTimer) bkTimer = setTimeout(backupNow, 3000); }
+function backupNow(){
+  bkTimer = null;
+  try { localStorage.setItem(BK, JSON.stringify({title: $('title').value, t0, lines, saved: savedCount, at: Date.now()})); }
+  catch (e) { diag(`控えを取れませんでした：${e.name}`); }
+}
+function dropBackup(){ try { localStorage.removeItem(BK); } catch(e){} }
+(function checkBackup(){
+  let b; try { b = JSON.parse(localStorage.getItem(BK) || 'null'); } catch(e){}
+  if (!b || !b.lines || !b.lines.length) return;
+  $('rN').textContent = b.lines.length;
+  $('rT').textContent = (b.title || '会議') + '／' + new Date(b.at).toLocaleString('ja-JP');
+  $('restore').classList.remove('hidden');
+  $('rYes').onclick = () => {
+    lines.length = 0; $('log').querySelectorAll('.ln:not(.interim)').forEach(n=>n.remove());
+    b.lines.forEach(l => { lines.push(l); renderLine(l); });
+    t0 = b.t0 || Date.now(); savedCount = Math.min(b.saved || 0, lines.length); $('title').value = b.title || '';
+    $('restore').classList.add('hidden');
+    $('count').textContent = `${lines.length} 件（戻しました。続けるなら「● 開始」）`;
+  };
+  $('rNo').onclick = () => { if (confirm('前回の文字起こしを捨てますか？（元に戻せません）')) { dropBackup(); $('restore').classList.add('hidden'); } };
+})();
 
 function makeRec(who, track){
   const rec = new SR();
@@ -129,13 +162,17 @@ function startRec(st){ st.track ? st.rec.start(st.track) : st.rec.start(); }
 
 async function start(){
   if (!SR) { alert('このブラウザは音声認識に対応していません。Chrome で開いてください。'); return; }
+  if (!lines.length && !$('restore').classList.contains('hidden') &&
+      !confirm('前回の文字起こしが戻さないまま残っています。新しく始めると、前回の分は上書きされます。よろしいですか？')) return;
   // 1) 相手の声：画面共有のシステム音声
   try {
     displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, systemAudio: 'include' });
   } catch (e) { diag(`getDisplayMedia: ${e.name} ${e.message}`); setSt('them', '共有がキャンセルされました', 'ng'); return; }
   const at = displayStream.getAudioTracks()[0];
   displayStream.getVideoTracks().forEach(v => { v.onended = stop; });
-  running = true; t0 = Date.now();
+  keepAwake();
+  running = true; if (!lines.length) t0 = Date.now();  // 続きから再開するときは時刻を引き継ぐ
+  $('restore').classList.add('hidden');
   $('go').textContent = '■ 終了'; $('go').classList.add('on');
   if (!at) { setSt('them', '音声が共有されていません（「システム音声も共有」をオンに）', 'ng'); diag('display: audio track なし'); }
   else {
@@ -153,13 +190,20 @@ async function start(){
   } else setSt('me', 'オフ', '');
 }
 
+// 文字起こし中は画面を消さない（PCのスリープで止まらないように）
+let wake = null;
+async function keepAwake(){ try { if ('wakeLock' in navigator) { wake = await navigator.wakeLock.request('screen'); diag('画面のスリープ防止：ON'); } } catch(e){ diag(`スリープ防止できず：${e.name}`); } }
+document.addEventListener('visibilitychange', () => { if (running && document.visibilityState === 'visible' && (!wake || wake.released)) keepAwake(); });
+
 function stop(){
   if (!running) return;
   running = false;
+  if (wake) { wake.release().catch(()=>{}); wake = null; }
   Object.values(recs).forEach(st => { st.wantRun = false; try { st.rec.stop(); } catch(e){} st.interimEl.textContent=''; });
   [displayStream, micStream].forEach(s => s && s.getTracks().forEach(t => t.stop()));
   $('go').textContent = '● 開始'; $('go').classList.remove('on');
   setSt('them','停止',''); if ($('useMic').checked) setSt('me','停止','');
+  backupNow();
   if (lines.length > savedCount) $('count').textContent = `${lines.length} 件 ― まだ保存していません（「TXTで保存」を押してください）`;
 }
 
@@ -182,18 +226,18 @@ async function saveTxt(){
       const h = await showSaveFilePicker({ id: 'kaigi-txt', suggestedName: name, startIn: 'documents',
         types: [{ description: 'テキスト', accept: { 'text/plain': ['.txt'] } }] });
       const w = await h.createWritable(); await w.write(blob); await w.close();
-      savedCount = lines.length; flash('save', `保存しました（${h.name}）`); return;
+      savedCount = lines.length; backupNow(); flash('save', `保存しました（${h.name}）`); return;
     } catch (e) { if (e.name === 'AbortError') return; diag(`保存先を選べませんでした：${e.name} → ダウンロードで保存`); }
   }
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
-  savedCount = lines.length; flash('save', 'ダウンロードに保存しました');
+  savedCount = lines.length; backupNow(); flash('save', 'ダウンロードに保存しました');
 }
 function flash(id, msg){ const b = $(id), o = b.dataset.label || (b.dataset.label = b.textContent); b.textContent = msg; setTimeout(()=>b.textContent = o, 2500); }
 
 $('go').onclick = () => { if (running) { stop(); if (lines.length) saveTxt(); } else start(); };
 $('copy').onclick = async () => { try { await navigator.clipboard.writeText(asText()); flash('copy','コピーしました'); } catch(e){ alert('コピーできませんでした：'+e.message); } };
 $('save').onclick = saveTxt;
-$('clear').onclick = () => { if (confirm('表示中の文字起こしを消しますか？')) { lines.length = 0; savedCount = 0; $('log').querySelectorAll('.ln:not(.interim)').forEach(n=>n.remove()); $('count').textContent='まだ文字はありません'; } };
+$('clear').onclick = () => { if (confirm('表示中の文字起こしを消しますか？')) { lines.length = 0; savedCount = 0; dropBackup(); $('log').querySelectorAll('.ln:not(.interim)').forEach(n=>n.remove()); $('count').textContent='まだ文字はありません'; } };
 window.addEventListener('beforeunload', e => { if (lines.length > savedCount) { e.preventDefault(); e.returnValue=''; } });
 </script>
 </body>
