@@ -37,7 +37,7 @@
 <body>
 <main>
   <h1>会議文字起こし（試験版）</h1>
-  <p class="lead">Zoom・Teams・Meet など、PCから聞こえる相手の声と、自分のマイクの声を、Chromeの音声認識で文字にします。終わったら「コピー」して Claude に渡せば議事録になります。</p>
+  <p class="lead">Zoom・Teams・Meet など、PCから聞こえる相手の声と、自分のマイクの声を、Chromeの音声認識で文字にします。「■ 終了」を押すと、文字起こしをTXTで保存します（保存先はそのPCの中で選べます。前回のフォルダを覚えます）。そのTXTを Claude に渡せば議事録になります。</p>
 
   <section class="card">
     <input type="text" id="title" placeholder="会議名（例：〇〇先生 打ち合わせ）">
@@ -58,7 +58,7 @@
       <span class="note" id="count">まだ文字はありません</span>
       <span>
         <button class="ghost" id="copy">コピー</button>
-        <button class="ghost" id="save">テキストで保存</button>
+        <button class="ghost" id="save">TXTで保存</button>
         <button class="ghost" id="clear">消す</button>
       </span>
     </div>
@@ -160,24 +160,41 @@ function stop(){
   [displayStream, micStream].forEach(s => s && s.getTracks().forEach(t => t.stop()));
   $('go').textContent = '● 開始'; $('go').classList.remove('on');
   setSt('them','停止',''); if ($('useMic').checked) setSt('me','停止','');
+  if (lines.length > savedCount) $('count').textContent = `${lines.length} 件 ― まだ保存していません（「TXTで保存」を押してください）`;
 }
 
 function asText(){
   const title = $('title').value.trim() || '会議';
   const d = new Date(t0 || Date.now());
-  const head = `# ${title}\n\n- 日時：${d.toLocaleString('ja-JP')}\n- 記録：Chrome音声認識による自動文字起こし（未校正）\n\n## 文字起こし\n\n`;
-  return head + lines.map(l => `${l.who==='them'?'相手':'自分'}［${l.t}］${l.text}`).join('\n') + '\n';
+  const head = `会議名：${title}\r\n日時：${d.toLocaleString('ja-JP')}\r\n記録：Chrome音声認識による自動文字起こし（未校正）\r\n\r\n`;
+  return head + lines.map(l => `${l.who==='them'?'相手':'自分'}［${l.t}］${l.text}`).join('\r\n') + '\r\n';
 }
 
-$('go').onclick = () => running ? stop() : start();
-$('copy').onclick = async () => { try { await navigator.clipboard.writeText(asText()); $('copy').textContent='コピーしました'; setTimeout(()=>$('copy').textContent='コピー',1500);} catch(e){ alert('コピーできませんでした：'+e.message); } };
-$('save').onclick = () => {
+// TXTで保存。保存先はそのPCの中で選ぶ（前回選んだフォルダをPCごとに覚える）
+let savedCount = 0;
+async function saveTxt(){
+  if (!lines.length) { alert('まだ文字起こしがありません。'); return; }
   const d = new Date(t0 || Date.now()), p = n => String(n).padStart(2,'0');
-  const name = `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${($('title').value.trim()||'会議').replace(/[\\/:*?"<>|]/g,'_')}_文字起こし.md`;
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([asText()], {type:'text/markdown'})); a.download = name; a.click();
-};
-$('clear').onclick = () => { if (confirm('表示中の文字起こしを消しますか？')) { lines.length = 0; $('log').querySelectorAll('.ln:not(.interim)').forEach(n=>n.remove()); $('count').textContent='まだ文字はありません'; } };
-window.addEventListener('beforeunload', e => { if (lines.length) { e.preventDefault(); e.returnValue=''; } });
+  const name = `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${($('title').value.trim()||'会議').replace(/[\\/:*?"<>|]/g,'_')}_文字起こし.txt`;
+  const blob = new Blob(['﻿' + asText()], {type:'text/plain'});  // BOM付きUTF-8＝メモ帳でも文字化けしない
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await showSaveFilePicker({ id: 'kaigi-txt', suggestedName: name, startIn: 'documents',
+        types: [{ description: 'テキスト', accept: { 'text/plain': ['.txt'] } }] });
+      const w = await h.createWritable(); await w.write(blob); await w.close();
+      savedCount = lines.length; flash('save', `保存しました（${h.name}）`); return;
+    } catch (e) { if (e.name === 'AbortError') return; diag(`保存先を選べませんでした：${e.name} → ダウンロードで保存`); }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  savedCount = lines.length; flash('save', 'ダウンロードに保存しました');
+}
+function flash(id, msg){ const b = $(id), o = b.dataset.label || (b.dataset.label = b.textContent); b.textContent = msg; setTimeout(()=>b.textContent = o, 2500); }
+
+$('go').onclick = () => { if (running) { stop(); if (lines.length) saveTxt(); } else start(); };
+$('copy').onclick = async () => { try { await navigator.clipboard.writeText(asText()); flash('copy','コピーしました'); } catch(e){ alert('コピーできませんでした：'+e.message); } };
+$('save').onclick = saveTxt;
+$('clear').onclick = () => { if (confirm('表示中の文字起こしを消しますか？')) { lines.length = 0; savedCount = 0; $('log').querySelectorAll('.ln:not(.interim)').forEach(n=>n.remove()); $('count').textContent='まだ文字はありません'; } };
+window.addEventListener('beforeunload', e => { if (lines.length > savedCount) { e.preventDefault(); e.returnValue=''; } });
 </script>
 </body>
 </html>
