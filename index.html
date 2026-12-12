@@ -49,6 +49,7 @@
     </div>
     <p class="note">「開始」を押すと共有画面の選択が出ます。<b>「画面全体」→「システム音声も共有する」をオン</b>にして共有してください（画面の映像は使いません）。<br>
       録音・文字起こしすることは、相手に一言伝えてください。音声は Chrome の音声認識（Google）で文字になります。</p>
+    <button id="resume" class="hidden" style="background:var(--rec);color:#fff;margin-top:12px">文字起こしを再開</button>
     <div class="st">
       <b>相手の声</b><span id="sThem">—</span>
       <b>自分の声</b><span id="sMe">—</span>
@@ -131,34 +132,75 @@ function dropBackup(){ try { localStorage.removeItem(BK); } catch(e){} }
   $('rNo').onclick = () => { if (confirm('前回の文字起こしを捨てますか？（元に戻せません）')) { dropBackup(); $('restore').classList.add('hidden'); } };
 })();
 
+// ---- 音声認識の見張り役 ----
+// Chrome の音声認識は、無音が続いたときなどに止まる。止まったら毎回「新しい認識」を作り直し、
+// 5秒ごとに見回って、動いていない・固まっているものを立て直す。
 function makeRec(who, track){
-  const rec = new SR();
-  rec.lang = 'ja-JP'; rec.continuous = true; rec.interimResults = true;
+  if (recs[who]) recs[who].interimEl.remove();
   const interimEl = document.createElement('p'); interimEl.className = 'ln interim';
   $('log').appendChild(interimEl);
-  const st = { rec, interimEl, wantRun: true, track };
+  const st = { who, track, interimEl, wantRun: true, rec: null, active: false, spawnedAt: 0, lastAlive: Date.now(), fails: 0 };
+  recs[who] = st;
+  try { spawn(st); } catch (e) { st.wantRun = false; throw e; }
+  startWatch();
+}
+function spawn(st){
+  const who = st.who;
+  if (st.rec) { const o = st.rec; o.onstart = o.onend = o.onerror = o.onresult = o.onaudiostart = o.onsoundstart = null; try { o.abort(); } catch(e){} }
+  const rec = new SR();
+  rec.lang = 'ja-JP'; rec.continuous = true; rec.interimResults = true;
+  st.rec = rec; st.active = false; st.spawnedAt = Date.now();
+  const alive = () => { st.lastAlive = Date.now(); };
+  rec.onstart = () => { st.active = true; st.fails = 0; alive(); setSt(who, '文字起こし中', 'ok'); hideResume(); };
+  rec.onaudiostart = alive; rec.onsoundstart = alive;
   rec.onresult = e => {
+    alive();
     let interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const r = e.results[i];
       if (r.isFinal) addLine(who, r[0].transcript); else interim += r[0].transcript;
     }
-    interimEl.textContent = interim ? `（${who==='them'?'相手':'自分'}）${interim}` : '';
+    st.interimEl.textContent = interim ? `（${who==='them'?'相手':'自分'}）${interim}` : '';
   };
-  rec.onstart = () => { setSt(who, '文字起こし中', 'ok'); diag(`${who}: start`); };
-  rec.onerror = e => { diag(`${who}: error ${e.error} ${e.message||''}`);
+  rec.onerror = e => {
+    if (e.error !== 'no-speech' && e.error !== 'aborted') diag(`${who}: error ${e.error} ${e.message||''}`);
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { st.wantRun = false; setSt(who, `使えません（${e.error}）`, 'ng'); }
   };
-  rec.onend = () => {   // Chrome は無音などで止まるので、続ける
-    diag(`${who}: end`);
-    if (running && st.wantRun && (!track || track.readyState === 'live')) {
-      setTimeout(() => { try { startRec(st); } catch(err){ diag(`${who}: restart失敗 ${err.message}`); } }, 300);
-    } else if (!running) setSt(who, '停止', '');
+  rec.onend = () => {
+    if (rec !== st.rec) return;           // 作り直した古いものは無視
+    st.active = false;
+    if (running && st.wantRun) {
+      setSt(who, '再接続中…', '');
+      const quick = Date.now() - st.spawnedAt < 2000;   // すぐ終わる（通信エラー等）ときは少し待つ
+      setTimeout(() => respawn(st, '終了'), quick ? 2000 : 300);
+    }
   };
-  recs[who] = st;
-  startRec(st);
+  st.track ? rec.start(st.track) : rec.start();
 }
-function startRec(st){ st.track ? st.rec.start(st.track) : st.rec.start(); }
+function respawn(st, why){
+  if (!running || !st.wantRun) return;
+  if (st.track && st.track.readyState !== 'live') { st.wantRun = false; setSt(st.who, '音声の共有が切れました。「■ 終了」→「● 開始」でやり直してください', 'ng'); return; }
+  try { spawn(st); } catch (e) { st.fails++; diag(`${st.who}: 再開失敗(${why}) ${e.name} ${e.message}`); }
+}
+let watchTimer = null;
+function startWatch(){
+  if (watchTimer) return;
+  watchTimer = setInterval(() => {
+    if (!running) return;
+    Object.values(recs).forEach(st => {
+      if (!st.wantRun) return;
+      const now = Date.now();
+      if (!st.active && now - st.spawnedAt > 8000) {            // 始まらない
+        st.fails++; diag(`${st.who}: 始まらないので作り直し（${st.fails}回目）`); respawn(st, '始まらない');
+      } else if (st.active && now - st.lastAlive > 90000) {      // 90秒なにも来ない＝固まっている可能性
+        diag(`${st.who}: 90秒反応なし→作り直し`); respawn(st, '無反応');
+      }
+      if (st.fails >= 3) { setSt(st.who, '止まっています。下の「再開」を押してください', 'ng'); showResume(); }
+    });
+  }, 5000);
+}
+function showResume(){ $('resume').classList.remove('hidden'); }
+function hideResume(){ if (!Object.values(recs).some(st => st.wantRun && st.fails >= 3)) $('resume').classList.add('hidden'); }
 
 async function start(){
   if (!SR) { alert('このブラウザは音声認識に対応していません。Chrome で開いてください。'); return; }
@@ -181,14 +223,28 @@ async function start(){
     catch (e) { setSt('them', `このChromeは相手の声の文字起こしに未対応（${e.name}）`, 'ng'); diag(`start(track): ${e.name} ${e.message}`); }
   }
   // 2) 自分の声：マイク
-  if ($('useMic').checked) {
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-      const mt = micStream.getAudioTracks()[0]; diag(`mic: ${mt.label}`);
-      try { makeRec('me', mt); } catch (e) { diag(`mic start(track): ${e.name} ${e.message} → 通常のマイク認識で再試行`); makeRec('me', null); }
-    } catch (e) { setSt('me', `マイクが使えません（${e.name}）`, 'ng'); diag(`getUserMedia: ${e.name} ${e.message}`); }
-  } else setSt('me', 'オフ', '');
+  if ($('useMic').checked) await startMic(); else setSt('me', 'オフ', '');
 }
+
+async function startMic(){
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const mt = micStream.getAudioTracks()[0]; diag(`mic: ${mt.label}`);
+    try { makeRec('me', mt); } catch (e) { diag(`mic start(track): ${e.name} ${e.message} → 通常のマイク認識で再試行`); makeRec('me', null); }
+  } catch (e) { setSt('me', `マイクが使えません（${e.name}）`, 'ng'); diag(`getUserMedia: ${e.name} ${e.message}`); }
+}
+function stopMic(){
+  const st = recs.me;
+  if (st) { st.wantRun = false; try { st.rec.abort(); } catch(e){} st.interimEl.textContent = ''; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  setSt('me', 'オフ', '');
+}
+// 途中でチェックを付け外ししても、すぐ効く
+$('useMic').addEventListener('change', () => { if (!running) return; $('useMic').checked ? startMic() : stopMic(); });
+$('resume').onclick = () => {   // 押したときは「ユーザー操作」扱いなので、確実に始め直せる
+  Object.values(recs).forEach(st => { if (st.wantRun || st.fails >= 3) { st.wantRun = true; st.fails = 0; respawn(st, '再開ボタン'); } });
+  $('resume').classList.add('hidden');
+};
 
 // 文字起こし中は画面を消さない（PCのスリープで止まらないように）
 let wake = null;
@@ -199,10 +255,11 @@ function stop(){
   if (!running) return;
   running = false;
   if (wake) { wake.release().catch(()=>{}); wake = null; }
+  clearInterval(watchTimer); watchTimer = null; $('resume').classList.add('hidden');
   Object.values(recs).forEach(st => { st.wantRun = false; try { st.rec.stop(); } catch(e){} st.interimEl.textContent=''; });
   [displayStream, micStream].forEach(s => s && s.getTracks().forEach(t => t.stop()));
   $('go').textContent = '● 開始'; $('go').classList.remove('on');
-  setSt('them','停止',''); if ($('useMic').checked) setSt('me','停止','');
+  setSt('them','停止',''); setSt('me', $('useMic').checked ? '停止' : 'オフ', '');
   backupNow();
   if (lines.length > savedCount) $('count').textContent = `${lines.length} 件 ― まだ保存していません（「TXTで保存」を押してください）`;
 }
